@@ -3,7 +3,8 @@ import logging
 import pathlib
 import pickle
 import random
-from typing import Literal, Sequence
+import re
+from typing import Literal, Optional, Sequence
 from urllib.parse import urlparse
 
 try:
@@ -25,6 +26,20 @@ logger = logging.getLogger(__name__)
 
 
 cle_vocab_size = len(alphabet.I3DSequence.alphabet)
+obj_id_pattern = re.compile(r"^(.*)/((\d+)-(\d+))?$")
+
+
+def obj_id_split(obj_id):
+    m = obj_id_pattern.match(obj_id)
+    if m and m.group(2):
+        return m.group(1), slice(int(m.group(3)) - 1, int(m.group(4)))
+    return obj_id, None
+
+
+def obj_id_join(obj_id, indices: Optional[slice] = None):
+    if indices is not None:
+        return f"{obj_id}/{indices.start + 1}-{indices.stop}"
+    return obj_id
 
 
 def line_iterator(file_paths: Sequence[str], batch_size=64):
@@ -70,6 +85,9 @@ def fasta_iterator(file_paths: Sequence[str], batch_size: int = 64):
                 yield batch
                 batch = []
 
+            description, indices = obj_id_split(description)
+            if indices is not None:
+                text = text[indices]
             batch.append({"id": description, "text": text})
     if batch:
         yield batch
@@ -86,6 +104,7 @@ def pdb_iterator(file_paths: Sequence[str], batch_size: int = 64):
 def pdb_transform(examples: dict, **kwargs):
     batch = []
     for pid, file_path in zip(examples["id"], examples["dataset"]):
+        pid, indices = obj_id_split(pid)
         processed_dir = pathlib.Path(file_path).parent / "processed"
         graph = torch.load(processed_dir / f"{pid}.pt", weights_only=False)
 
@@ -98,7 +117,7 @@ def pdb_transform(examples: dict, **kwargs):
         graph.coord_mask[:, o_idx] = graph.coord_mask[:, cb_idx]
         graph.coord_mask[:,cb_idx] = o
 
-        batch.append(graph)
+        batch.append(pyg_slice(graph, indices))
     return pyg_transform(batch, **kwargs)
 
 
@@ -209,10 +228,10 @@ def foldcomp_dataset(file_path: str):
             ID or its index."""
             if isinstance(idx, int):
                 idx = self.ids[idx]
-            name = idx
+            name, indices = obj_id_split(idx)
             idx = self.protein_to_idx[name]
             data = foldcomp.get_data(self.db[idx])  # type: ignore
-            return self.fc_to_pyg(data, name)
+            return pyg_slice(self.fc_to_pyg(data, obj_id_join(name, indices)), indices)
 
         def __del__(self):
             if hasattr(self, "_stack"):
@@ -279,6 +298,23 @@ def foldcomp_transform(examples: dict, **kwargs):
             )
         batch.append(graph)
     return pyg_transform(batch, gly_idx=6, **kwargs)
+
+def pyg_slice(graph, indices: Optional[slice] = None):
+    if indices is not None:
+        for attr in (
+            "coords",
+            "coord_mask",
+            "residues",
+            "residue_id",
+            "chains",
+            "residue_type",
+            "b_factor",
+            "seq_pos",
+            "residue_pdb_idx",
+        ):
+            if hasattr(graph, attr):
+                setattr(graph, attr, getattr(graph, attr)[indices])
+    return graph
 
 
 def pyg_dropout(

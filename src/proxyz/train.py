@@ -214,6 +214,20 @@ from proxyz.utils import data_utils, model_utils, dict2object
     "length. Useful for controlling memory usage with variable-length inputs.",
 )
 @click.option(
+    "--crop_min_length",
+    type=int,
+    default=None,
+    help="Minimum sequence length to enable random prefix cropping. Sequences shorter "
+    "than this value are kept intact.",
+)
+@click.option(
+    "--crop_p",
+    type=float,
+    default=0,
+    help="Probability of applying random prefix cropping to eligible sequences. "
+    "Discards a random N-terminal fragment to improve robustness."
+)
+@click.option(
     "--fim_rate",
     type=float,
     default=0.0,
@@ -444,7 +458,11 @@ def main(**args):
         fim_sft_style=args.fim_sft_style,
         max_length=max_sequence_length,
     )
-    train_dataset = train_dataset.with_transform(tokenize_function)
+    train_dataset = train_dataset.with_transform(
+        functools.partial(
+            tokenize_function, crop_min_length=args.crop_min_length, crop_p=args.crop_p
+        )
+    )
     if eval_dataset:
         eval_dataset = eval_dataset.with_transform(tokenize_function)
 

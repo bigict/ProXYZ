@@ -299,6 +299,7 @@ def foldcomp_transform(examples: dict, **kwargs):
         batch.append(graph)
     return pyg_transform(batch, gly_idx=6, **kwargs)
 
+
 def pyg_slice(graph, indices: Optional[slice] = None):
     if indices is not None:
         for attr in (
@@ -314,6 +315,14 @@ def pyg_slice(graph, indices: Optional[slice] = None):
         ):
             if hasattr(graph, attr):
                 setattr(graph, attr, getattr(graph, attr)[indices])
+    return graph
+
+
+def pyg_crop(graph, min_length: Optional[int] = None, p: float = 0):
+    if min_length is not None and len(graph.residues) > min_length:
+        if random.random() < p:
+            idx = random.randint(1, len(graph.residues) - min_length)
+            graph = pyg_slice(graph, slice(idx, None))
     return graph
 
 
@@ -358,6 +367,9 @@ def pyg_transform(batch: list, gly_idx: int = 7, **kwargs) -> dict:
     span_min = env("proxyz_dataset_pyg_dropout_span_min", 1)
     span_max = env("proxyz_dataset_pyg_dropout_span_max", 10)
 
+    crop_min_length = kwargs.get("crop_min_length", None)
+    crop_p = kwargs.get("crop_p", 0)
+
     pid_list = []
     coord, coord_mask, residue_idx, seq = [], [], [], []
     cle, pseudo_beta, pseudo_beta_mask = [], [], []
@@ -376,6 +388,7 @@ def pyg_transform(batch: list, gly_idx: int = 7, **kwargs) -> dict:
             span_max=span_max,
             ca_idx=ca_idx,
         )
+        graph = pyg_crop(graph, min_length=crop_min_length, p=crop_p)
 
         pid_list.append(graph.id)
         coord.append(graph.coords)

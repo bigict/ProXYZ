@@ -148,14 +148,19 @@ def foldcomp_dataset(file_path: str):
                         else:
                             self.env = lmdb.open(f"{ID2IDX_FILE}", map_size=1<<36)
                             with self.env.begin(write=True) as txn:
+                                # FIX: entries in .lookup are not always sorted
+                                #      sequentially by that key.
+                                def items(f):
+                                    for line in lines(f):
+                                        db_idx, db_key, _ = line.split("\t")
+                                        yield int(db_idx), db_key
+
                                 with open(LOOKUP_FILE, "r") as f:
-                                    for idx, line in tqdm(
-                                        enumerate(lines(f)), desc="protein_to_idx"
+                                    for idx, (_, key) in tqdm(
+                                        enumerate(sorted(items(f), key=lambda x: x[0])),
+                                        desc="protein_to_idx",
                                     ):
-                                        txn.put(
-                                            pickle.dumps(line.split("\t")[1]),
-                                            pickle.dumps(idx),
-                                        )
+                                        txn.put(pickle.dumps(key), pickle.dumps(idx))
 
                     def __len__(self):
                         with self.env.begin() as txn:

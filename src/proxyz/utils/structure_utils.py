@@ -69,10 +69,12 @@ def contact_precision(
     if src_lengths is not None:
         # If the lengths of the individual sequences are provided, mask positions
         # that are farther than the end of the sequence.
-        valid = seqlen_range.unsqueeze(0) < src_lengths.unsqueeze(1)
-        valid_mask &= valid.unsqueeze(1) & valid.unsqueeze(2)
+        # valid = seqlen_range.unsqueeze(0) < src_lengths.unsqueeze(1)
+        # valid_mask &= valid.unsqueeze(1) & valid.unsqueeze(2)
+        assert torch.equal(src_lengths, torch.sum((targets >= 0).any(-1), dim=-1))
     else:
-        src_lengths = torch.full([batch_size], seqlen, device=device, dtype=torch.long)
+        # src_lengths = torch.full([batch_size], seqlen, device=device, dtype=torch.long)
+        src_lengths = torch.sum((targets >= 0).any(-1), dim=-1)
 
     # Fill in the logit tensor with -inf for all invalid positions
     predictions = predictions.masked_fill(~valid_mask, float("-inf"))

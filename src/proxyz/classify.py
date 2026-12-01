@@ -258,7 +258,7 @@ def main(**args):
                 )
                 result["PPL/char"] = char_ppl.item()
                 result["PPL/token"] = ppl.item()
-                ppl *= char_ppl
+                # ppl *= char_ppl
             result["PPL"] = ppl.item()
             if distogram_metrics is not None:
                 result["valid"] = valid_length[idx].item()

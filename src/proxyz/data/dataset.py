@@ -236,7 +236,12 @@ def foldcomp_dataset(file_path: str):
             name, indices = obj_id_split(idx)
             idx = self.protein_to_idx[name]
             data = foldcomp.get_data(self.db[idx])  # type: ignore
-            return pyg_slice(self.fc_to_pyg(data, obj_id_join(name, indices)), indices)
+
+            graph = self.fc_to_pyg(data, obj_id_join(name, indices))
+            if not hasattr(graph, "coord_mask"):
+                graph.coord_mask = (graph.coords != graph.fill_value)[:, :, 0]
+
+            return pyg_slice(graph, indices, crop=False)
 
         def __del__(self):
             if hasattr(self, "_stack"):
@@ -305,21 +310,28 @@ def foldcomp_transform(examples: dict, **kwargs):
     return pyg_transform(batch, gly_idx=6, **kwargs)
 
 
-def pyg_slice(graph, indices: Optional[slice] = None):
+def pyg_slice(graph, indices: Optional[slice] = None, crop: bool = True):
     if indices is not None:
-        for attr in (
-            "coords",
-            "coord_mask",
-            "residues",
-            "residue_id",
-            "chains",
-            "residue_type",
-            "b_factor",
-            "seq_pos",
-            "residue_pdb_idx",
-        ):
-            if hasattr(graph, attr):
-                setattr(graph, attr, getattr(graph, attr)[indices])
+        if crop:
+            for attr in (
+                "coords",
+                "coord_mask",
+                "residues",
+                "residue_id",
+                "chains",
+                "residue_type",
+                "b_factor",
+                "seq_pos",
+                "residue_pdb_idx",
+            ):
+                if hasattr(graph, attr):
+                    setattr(graph, attr, getattr(graph, attr)[indices])
+        else:
+            assert hasattr(graph, "coord_mask")
+            if indices.start is not None:
+                graph.coord_mask[:indices.start] = False
+            if indices.stop  is not None:
+                graph.coord_mask[indices.stop:] = False
     return graph
 
 

@@ -229,6 +229,17 @@ def main(**args):
         else:
             distogram_metrics = None
 
+        if outputs.cle_logits is not None and "cle_labels" in input_ids:
+            cle_labels = input_ids["cle_labels"]
+            cle_pred = outputs.cle_logits.argmax(-1)
+            cle_mask = cle_labels != processor.ignore_index
+            cle_correct = cle_labels == cle_pred
+            cle_metrics = {
+                "Acc/CLE": (cle_correct * cle_mask).sum(-1) / (cle_mask.sum(-1) + 1e-6),
+            }
+        else:
+            cle_metrics = None
+
         batched_result = []
         for idx in range(len(input_ids["id"])):
             result = {
@@ -252,6 +263,9 @@ def main(**args):
             if distogram_metrics is not None:
                 result["valid"] = valid_length[idx].item()
                 for key, value in distogram_metrics.items():
+                    result[key] = value[idx].item()
+            if cle_metrics is not None:
+                for key, value in cle_metrics.items():
                     result[key] = value[idx].item()
             batched_result.append(result)
 

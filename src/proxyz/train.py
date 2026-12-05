@@ -483,7 +483,8 @@ def main(**args):
             super().__init__(**kwargs)
 
             self.train_sampler = train_sampler
-            self._logs = {}
+            self._train_logs = {}
+            self._eval_logs = {}
 
         def _get_train_sampler(self, train_dataset: Dataset = None):
             if self.train_sampler is not None:
@@ -497,6 +498,75 @@ def main(**args):
             if self.processing_class is not None:
                 inputs = data_utils.prepare_inputs(self.processing_class, inputs)
             return inputs
+
+        def _local_mean_loss(self, loss: torch.Tensor, scale: int = 1) -> float:
+            # Rank-local per-token mean contribution. The cross-rank sum is
+            # deferred to log() so micro-batches stay collective-free: a
+            # per-micro-batch all_reduce would defeat DDP no_sync pipelining
+            # under gradient accumulation (straggler wait at every micro-batch).
+            if self.args.n_gpu > 1:
+                # nn.DataParallel: mean over gathered replicas cancels the n_gpu
+                # scaling that compute_loss applies in-place; already global.
+                return loss.detach().mean().item()
+            # DDP / single process: undo exactly the scaling HF applied to `loss`
+            # (see compute_loss). Summing this local contribution across ranks at
+            # log time yields the global per-token mean.
+            return (loss.detach() / scale).item()
+
+        def _reduce_scalars(self, values: list[float]) -> list[float]:
+            # One batched cross-rank SUM at log time; a no-op under single
+            # process / nn.DataParallel (num_processes == 1). Key order must
+            # match across ranks (same model config and accumulation path).
+            if self.accelerator.num_processes <= 1 or not values:
+                return values
+            tensor = torch.tensor(values, device=self.accelerator.device)
+            tensor = self.accelerator.reduce(tensor, reduction="sum")
+            return tensor.tolist()
+
+        def _track_fim_metrics(self, inputs, outputs, loss, loss_scale: int = 1):
+            # All values are rank-local; cross-rank aggregation happens once in
+            # log() (see _reduce_scalars), keeping micro-batches collective-free.
+            n_fim, n_std = (
+                inputs["is_fim"].sum().item(), (~inputs["is_fim"]).sum().item()
+            )
+            n_total = n_fim + n_std
+            if n_total == 0:
+                return
+
+            mean_loss = self._local_mean_loss(loss, loss_scale)
+
+            # Per-head losses, token and aux treated identically. Model outputs
+            # are unscaled snapshots (token_loss is cloned in the model), so
+            # direct reads stay correct even if the total loss is later
+            # recombined (e.g. weighted aux heads).
+            heads = {}
+            for key, val in outputs.items():
+                if key.endswith("_loss"):
+                    if val is not None:
+                        heads[key] = val.detach().mean().item()
+                    else:
+                        heads[key] = .0
+
+            if self.model.training:
+                def add(key, val):
+                    self._train_logs[key] = self._train_logs.get(key, 0.0) + val
+
+                for tag, n in [("fim", n_fim), ("std", n_std)]:
+                    add(f"n_{tag}", n)
+                    add(f"loss_{tag}", mean_loss * n / n_total)
+                    for key, val in heads.items():
+                        add(f"{key}_{tag}", val * n / n_total)
+            else:
+                # Sample-weighted eval average; keep the proportional split semantics.
+                def accum(key, num, den):
+                    cur = self._eval_logs.get(key, [0.0, 0.0])
+                    self._eval_logs[key] = [p + q for p, q in zip(cur, [num, den])]
+
+                for tag, n in [("fim", n_fim), ("std", n_std)]:
+                    accum(f"n_{tag}", n, 0.0)
+                    accum(f"loss_{tag}", mean_loss * n, n)
+                    for key, val in heads.items():
+                        accum(f"{key}_{tag}", val * n, n)
 
         def compute_loss(
             self, model, inputs, return_outputs=False, num_items_in_batch=None
@@ -531,45 +601,32 @@ def main(**args):
                 loss_scale = 1
             # pylint: enable=line-too-long
 
-            def logs_update(key, val):
-                if self.model.training:
-                    if key in self._logs:
-                        self._logs[key] += val
-                    else:
-                        self._logs[key] = val
-                else:
-                    key = f"eval_{key}"
-                    if key in self._logs:
-                        self._logs[key].append(val)
-                    else:
-                        self._logs[key] = [val]
-
-            n_fim, n_std = (
-                inputs["is_fim"].sum().item(), (~inputs["is_fim"]).sum().item()
-            )
-            for tag, n in [("fim", n_fim), ("std", n_std)]:
-                logs_update(f"n_{tag}", n * loss_scale)
-                if n > 0:
-                    # DataParallel gathers per-replica losses into a vector;
-                    # mean() reduces them and is a no-op on scalar losses.
-                    val = loss.detach().mean().item()
-                    logs_update(f"loss_{tag}", val * n / (n_fim + n_std))
-                    for key, val in outputs.items():
-                        if key.endswith("_loss") and val is not None:
-                            val = val.detach().mean().item() * loss_scale
-                            logs_update(f"{key}_{tag}", val * n / (n_fim + n_std))
+            if "is_fim" in inputs and loss is not None:
+                self._track_fim_metrics(inputs, outputs, loss, loss_scale)
 
             return (loss, outputs) if return_outputs else loss
 
         def log(self, logs, start_time=None):
-            if self._logs:
-                for key, val in self._logs.items():
-                    if isinstance(val, list):
-                        val = sum(val) / len(val)  # Avg.
-                    logs[key] = val / max(self.state.global_step - self._last_logged, 1)
-
+            # Emit training metrics only on training-log steps (those carrying the
+            # standard `loss`), so they average over the same step window as `loss`
+            # even when an eval-only log() call happens between training logs.
+            if self._train_logs and "loss" in logs:
+                keys = sorted(self._train_logs)
+                reduced = self._reduce_scalars([self._train_logs[k] for k in keys])
+                delta = max(self.state.global_step - self._last_logged, 1)
+                for key, val in zip(keys, reduced):
+                    logs[key] = val / delta
+                self._train_logs.clear()
                 self._last_logged = self._globalstep_last_logged
-                self._logs.clear()
+
+            if self._eval_logs:
+                keys = sorted(self._eval_logs)
+                flat = [v for k in keys for v in self._eval_logs[k]]
+                reduced = self._reduce_scalars(flat)
+                for i, key in enumerate(keys):
+                    num, den = reduced[2 * i], reduced[2 * i + 1]
+                    logs[f"eval_{key}"] = num / den if den > 0 else num
+                self._eval_logs.clear()
 
             super().log(logs, start_time=start_time)
 

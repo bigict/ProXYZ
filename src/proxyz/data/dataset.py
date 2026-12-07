@@ -375,6 +375,11 @@ def pyg_transform(batch: list, gly_idx: int = 7, **kwargs) -> dict:
     crop_min_length = kwargs.get("crop_min_length", None)
     crop_p = kwargs.get("crop_p", 0)
 
+    # IDs whose structure supervision must be withheld (e.g. homologous to the
+    # evaluation set). Callers are expected to pass a set; membership is tested
+    # per graph.
+    coord_mask_list = kwargs.get("coord_mask_list", None)
+
     pid_list = []
     coord, coord_mask, residue_idx, seq = [], [], [], []
     cle, pseudo_beta, pseudo_beta_mask = [], [], []
@@ -394,6 +399,15 @@ def pyg_transform(batch: list, gly_idx: int = 7, **kwargs) -> dict:
             ca_idx=ca_idx,
         )
         graph = pyg_crop(graph, min_length=crop_min_length, p=crop_p)
+        if coord_mask_list:
+            # graph.id may carry a slice suffix (e.g. "P12345/10-50"); blacklists
+            # list bare IDs, so test the base name as well.
+            base_id, _ = obj_id_split(graph.id)
+            if base_id in coord_mask_list or graph.id in coord_mask_list:
+                # Zeroing the mask propagates to pseudo_beta_mask (distogram) and
+                # makes the 3di encoder emit ignore_index for CLE. Sequence and
+                # residue indices are kept.
+                graph.coord_mask[:, :] = False
 
         pid_list.append(graph.id)
         coord.append(graph.coords)

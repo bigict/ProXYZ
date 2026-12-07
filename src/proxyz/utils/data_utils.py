@@ -31,7 +31,8 @@ def tokenize_function(
     transform = dataset.data_transform(data_format)
     if transform is not None:
         transform_kwargs = {
-            k: kwargs.pop(k) for k in ("crop_min_length", "crop_p") if k in kwargs
+            k: kwargs.pop(k)
+            for k in ("crop_min_length", "crop_p", "coord_mask_list") if k in kwargs
         }
         examples = transform(
             examples, ignore_index=processor.ignore_index, **transform_kwargs

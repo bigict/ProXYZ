@@ -110,10 +110,10 @@ def pdb_transform(examples: dict, **kwargs):
 
         # NOTE: swap CB and O atoms
         o_idx, cb_idx = 4, 3
-        o = graph.coords[:, o_idx, :]
+        o = graph.coords[:, o_idx, :].clone()
         graph.coords[:, o_idx, :] = graph.coords[:, cb_idx, :]
         graph.coords[:,cb_idx, :] = o
-        o = graph.coord_mask[:, o_idx]
+        o = graph.coord_mask[:, o_idx].clone()
         graph.coord_mask[:, o_idx] = graph.coord_mask[:, cb_idx]
         graph.coord_mask[:,cb_idx] = o
 

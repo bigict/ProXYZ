@@ -31,9 +31,11 @@ from proxyz.utils import data_utils, dict2object, model_utils, structure_utils
     "--cluster_files",
     type=click.Path(),
     multiple=True,
-    help="Clustering files for cluster-based sampling. Each file has two columns: "
-    "cluster_id and data_row_id. Sampling weight = n / (1 + log(n)) or 1 + log(n) "
-    "where n is cluster size.",
+    help="Clustering files for cluster-based sampling: a TSV of "
+    "'cluster_id<TAB>data_row_id...' or an LMDB directory ending in '.db'. "
+    "Per-cluster weight = (1 + log(n)) ** power, where n is the cluster size. "
+    "Append '#W' to scale all weights from that file, e.g. 'clusters.tsv#2.0' "
+    "(default W=1.0).",
 )
 @click.option(
     "--data_format",

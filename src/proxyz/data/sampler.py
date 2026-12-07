@@ -4,6 +4,7 @@ from collections.abc import Iterator
 import math
 import pickle
 from typing import Literal, Sequence
+from urllib.parse import urlparse
 
 from datasets import Dataset
 import numpy as np
@@ -84,7 +85,7 @@ def from_cluster_files(
 
     # Assign weights to each sample
     sample_weights = np.zeros(len(dataset), dtype=np.float32)  # disabled by default
-    for _, data_row_ids in iter_cluster_map(file_paths):
+    for _, data_row_ids, cluster_w in iter_cluster_map(file_paths):
         # Filtering
         data_row_ids = [
             data_row_id for data_row_id in data_row_ids if data_row_id in seq_to_idx
@@ -96,7 +97,7 @@ def from_cluster_files(
                 power=env("proxyz_dataset_sampler_reweighting_power", 1.0),
             )
             indices = [seq_to_idx[data_row_id] for data_row_id in data_row_ids]
-            sample_weights[indices] = weight / len(data_row_ids)
+            sample_weights[indices] = weight * cluster_w / len(data_row_ids)
             num_samples += 1
 
     # Create WeightedRandomSampler
@@ -110,7 +111,13 @@ def from_cluster_files(
 
 
 def iter_cluster_map(file_paths: Sequence[str]):
-    def cluster_map_from_file(file_path):
+    def cluster_map_parse_filename(file_path: str):
+        o = urlparse(file_path)
+        if o.fragment:
+            return o.path, float(o.fragment)
+        return o.path, 1.0
+
+    def cluster_map_from_file(file_path: str, weight: float = 1.0):
         # Load the cluster file and build mapping: data_row_id -> cluster_id
         cluster_map = defaultdict(list)  # cluster_id -> [data_row_id]
 
@@ -119,9 +126,11 @@ def iter_cluster_map(file_paths: Sequence[str]):
                 cluster_id, *data_row_ids = line.split("\t")
                 cluster_map[cluster_id] += data_row_ids
 
-        yield from cluster_map.items()
+        # yield from cluster_map.items()
+        for key, values in cluster_map.items():
+            yield key, values, weight
 
-    def cluster_map_from_db(file_path):
+    def cluster_map_from_db(file_path: str, weight: float = 1.0):
         import lmdb  # pylint: disable=import-outside-toplevel
 
         with lmdb.open(file_path, readonly=True, lock=False, max_dbs=1) as ctx:
@@ -134,13 +143,14 @@ def iter_cluster_map(file_paths: Sequence[str]):
                         values = [
                             pickle.loads(value) for value in cursor.iternext_dup()
                         ]
-                        yield key, values
+                        yield key, values, weight
 
                         if not cursor.next_nodup():
                             break
 
     for file_path in tqdm(file_paths, desc="iter_cluster_map"):
+        file_path, weight = cluster_map_parse_filename(file_path)
         if file_path.endswith(".db"):
-            yield from cluster_map_from_db(file_path)
+            yield from cluster_map_from_db(file_path, weight=weight)
         else:
-            yield from cluster_map_from_file(file_path)
+            yield from cluster_map_from_file(file_path, weight=weight)

@@ -9,6 +9,7 @@ import torch
 from transformers import PreTrainedTokenizerFast, Trainer, TrainingArguments
 
 from proxyz.data import dataset, sampler
+from proxyz.data.utils import lines, opener
 from proxyz.models import XYZConfig, XYZForCausalLM, XYZProcessor
 from proxyz.utils import data_utils, model_utils, dict2object
 
@@ -226,6 +227,16 @@ from proxyz.utils import data_utils, model_utils, dict2object
     default=0,
     help="Probability of applying random prefix cropping to eligible sequences. "
     "Discards a random N-terminal fragment to improve robustness."
+)
+@click.option(
+    "--coord_mask_file",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="File of protein IDs (one per line, '#' comments and blank lines skipped) "
+    "whose structure supervision is withheld during training, e.g. proteins with "
+    "sequence identity >= 0.30 to the evaluation set. Sequence supervision is kept; "
+    "coordinate, distogram and CLE/3di targets are masked out. "
+    "Applied to the training split only.",
 )
 @click.option(
     "--fim_rate",
@@ -448,6 +459,17 @@ def main(**args):
             print(f"--- Cluster-based sampling ---")  # pylint: disable=f-string-without-interpolation
             print(f"Clusters: {len(train_sampler):,}")
 
+    # IDs whose structure must not be supervised (train split only).
+    coord_mask_list = None
+    if args.coord_mask_file:
+        with opener(args.coord_mask_file) as f:
+            coord_mask_list = frozenset(
+                line for line in lines(f) if not line.startswith("#")
+            )
+        if args.verbose:
+            print("--- Structure masking ---")
+            print(f"IDs with structure withheld: {len(coord_mask_list):,}")
+
     # Apply tokenization
     tokenize_function = functools.partial(
         data_utils.tokenize_function,
@@ -462,7 +484,10 @@ def main(**args):
     )
     train_dataset = train_dataset.with_transform(
         functools.partial(
-            tokenize_function, crop_min_length=args.crop_min_length, crop_p=args.crop_p
+            tokenize_function,
+            crop_min_length=args.crop_min_length,
+            crop_p=args.crop_p,
+            coord_mask_list=coord_mask_list,
         )
     )
     if eval_dataset:

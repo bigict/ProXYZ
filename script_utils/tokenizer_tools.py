@@ -1,6 +1,9 @@
 import collections
+import random
 from typing import Sequence
 
+from Bio import Align
+from Bio.Data import IUPACData
 import click
 import pandas as pd
 from loguru import logger
@@ -202,6 +205,12 @@ def train(**args):
     "--renyi_alpha", type=float, default=2.5, help="The order of Rényi Entropy."
 )
 @click.option(
+    "--mutation_stability_n_trials",
+    type=int,
+    default=3,
+    help="Number of trials to do to evaluate mutation stability."
+)
+@click.option(
     "-o", "--output",
     type=click.Path(),
     default=None,
@@ -209,9 +218,12 @@ def train(**args):
     "Columns: id, length, num_tokens, unk_count, tokens_per_word, unk_rate. "
     "If omitted, only the aggregate summary is printed."
 )
+@click.option("--seed", type=int, default=42, help="Random seed for reproducibility.")
 @click.option("-v", "--verbose", is_flag=True, help="verbose output.")
 def evaluate(**args):
     args = dict2object(**args)
+
+    random.seed(args.seed)
 
     # Restoring model from learned vocab/merges
     tokenizer = Tokenizer.from_file(args.model)
@@ -220,6 +232,14 @@ def evaluate(**args):
     total_words = 0
     unk_count = 0
     token_counts = collections.Counter()
+    mutation_stabilities = []
+
+    # To calculate standard Levenshtein edit distance
+    aligner = Align.PairwiseAligner()
+    aligner.match_score = 0.0
+    aligner.mismatch_score = -1.0
+    aligner.open_gap_score = -1.0
+    aligner.extend_gap_score = -1.0
 
     unk_id = tokenizer.token_to_id("[UNK]")
 
@@ -238,25 +258,54 @@ def evaluate(**args):
             total_words += n_chars
             unk_count += n_unk
 
+            edit_distances = None
+            if args.mutation_stability_n_trials > 0 and n_chars > 0:
+                # Introduces single random amino acid point mutations and measures:
+                # - Mean Token Edit Distance: Ideal is ~1.0 (only 1 token changes per 1
+                #   residue mutation).
+                # - Cascade Rate: % of mutations that alter >1 token (destabilizing
+                #   U-Net skip connections).
+                edit_distances = np.zeros(
+                    args.mutation_stability_n_trials, dtype=np.float64
+                )
+                for i in range(args.mutation_stability_n_trials):
+                    pos = random.randrange(n_chars)
+                    mut_aa = random.choice(
+                        [
+                            aa for aa in IUPACData.protein_letters
+                            if aa != record["text"][pos]
+                        ]
+                    )
+                    mut_seq = record["text"][:pos] + mut_aa + record["text"][pos + 1:]
+                    edit_distances[i] = -aligner.score(
+                        encoded.ids, tokenizer.encode(mut_seq).ids
+                    )
+                mutation_stabilities.append(edit_distances)
+
             if args.output is not None:
                 # Per-sequence tokens per residue (char) and UNK rate (%).
                 tpw = n_tokens / n_chars if n_chars > 0 else 0
                 ur = (n_unk / n_tokens) * 100 if n_tokens > 0 else 0
-                rows.append(
-                    {
-                        "id": record["id"],
-                        "length": n_chars,
-                        "num_tokens": n_tokens,
-                        "unk_count": n_unk,
-                        "tokens_per_word": tpw,
-                        "unk_rate": ur,
-                    }
-                )
+                row = {
+                    "id": record["id"],
+                    "length": n_chars,
+                    "num_tokens": n_tokens,
+                    "unk_count": n_unk,
+                    "tokens_per_word": tpw,
+                    "unk_rate": ur,
+                }
+                if edit_distances is not None:
+                    row["mean_token_edit_dist"] = float(np.mean(edit_distances))
+                    row["cascade_rate_pct"] = float(np.mean(edit_distances > 1) * 100)
+                rows.append(row)
 
     if rows and args.output is not None:
         df = pd.DataFrame(rows)
         with opener(args.output, "w") as f:
             df.to_csv(f, index=False, float_format="%.4f")
+        if args.verbose:
+            print("Evaluation Summary:")
+            print(df.describe())
 
     # 1. Tokens per residue (proteins have no word boundaries). 1.0 = character
     # level, below 1.0 = subword compression. The 1.1-1.4 heuristic from natural
@@ -291,6 +340,12 @@ def evaluate(**args):
             f"{renyi_efficiency:.3f}"
         )
         print(f"Active Vocab Rate: {active_vocab_ratio:.3f}")
+    if mutation_stabilities:
+        mutation_stabilities = np.concatenate(mutation_stabilities)
+        mean_token_edit_dist = float(np.mean(mutation_stabilities))
+        cascade_rate_pct = float(np.mean(mutation_stabilities > 1) * 100)
+        print(f"Mean Token Edit Distance: {mean_token_edit_dist:.3f}")
+        print(f"Cascade Rate: {cascade_rate_pct:.3f}%")
 
 
 @main.command("viz", context_settings={"show_default": True})

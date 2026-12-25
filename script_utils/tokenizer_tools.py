@@ -1,8 +1,10 @@
+import collections
 from typing import Sequence
 
 import click
 import pandas as pd
 from loguru import logger
+import numpy as np
 from tokenizers import Tokenizer
 from tokenizers.models import BPE, WordPiece, WordLevel, Unigram
 from tokenizers.trainers import (
@@ -197,6 +199,9 @@ def train(**args):
 )
 @click.option("--batch_size", type=int, default=5000, help="The batch size.")
 @click.option(
+    "--renyi_alpha", type=float, default=2.5, help="The order of Rényi Entropy."
+)
+@click.option(
     "-o", "--output",
     type=click.Path(),
     default=None,
@@ -214,6 +219,7 @@ def evaluate(**args):
     total_tokens = 0
     total_words = 0
     unk_count = 0
+    token_counts = collections.Counter()
 
     unk_id = tokenizer.token_to_id("[UNK]")
 
@@ -226,6 +232,7 @@ def evaluate(**args):
             n_tokens = len(encoded.ids)
             n_chars = len(record["text"])
             n_unk = encoded.ids.count(unk_id)
+            token_counts.update(encoded.ids)
 
             total_tokens += n_tokens
             total_words += n_chars
@@ -259,8 +266,31 @@ def evaluate(**args):
     # 2. UNK Rate (Should be as close to 0% as possible)
     unk_rate = (unk_count / total_tokens) * 100 if total_tokens > 0 else 0
 
-    print(f"Tokens per Word: {tokens_per_word:.2f}")
-    print(f"UNK Token Rate:  {unk_rate:.2f}%")
+    print(f"Tokens per Word: {tokens_per_word:.3f}")
+    print(f"UNK Token Rate:  {unk_rate:.3f}%")
+    if token_counts:
+        # 3 Probability distribution over active vocabulary
+        counts = np.array(list(token_counts.values()), dtype=np.float64)
+        probs = counts / counts.sum()
+        vocab_size = tokenizer.get_vocab_size(with_added_tokens=False)
+        # Shannon Entropy (bits)
+        shannon_h = -np.sum(probs * np.log2(probs))
+        # Rényi Entropy & Normalized Efficiency (0 to 1)
+        if args.renyi_alpha == 1.0:
+            renyi_h = shannon_h
+        else:
+            renyi_h = np.log2(
+                np.sum(probs ** args.renyi_alpha)
+            ) / (1.0 - args.renyi_alpha)
+        renyi_efficiency = renyi_h / np.log2(vocab_size)
+        active_vocab_ratio = len(token_counts) / vocab_size
+
+        print(f"Shannon Entropy: {shannon_h:.3f}")
+        print(
+            f"Rényi Efficiency (Higher = balanced vocab usage, fewer dead token): "
+            f"{renyi_efficiency:.3f}"
+        )
+        print(f"Active Vocab Rate: {active_vocab_ratio:.3f}")
 
 
 @main.command("viz", context_settings={"show_default": True})

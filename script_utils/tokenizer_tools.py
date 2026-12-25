@@ -4,79 +4,158 @@ import click
 import pandas as pd
 from loguru import logger
 from tokenizers import Tokenizer
-from tokenizers.models import BPE
-from tokenizers.trainers import BpeTrainer
+from tokenizers.models import BPE, WordPiece, WordLevel, Unigram
+from tokenizers.trainers import (
+    BpeTrainer, WordPieceTrainer, WordLevelTrainer, UnigramTrainer
+)
 
 from proxyz.data import dataset
 from proxyz.data.utils import opener
 from proxyz.utils import dict2object
 
+"""Train and inspect subword tokenizers over protein sequences.
+
+Commands: train / evaluate / viz / vocab.
+
+Algorithms
+----------
+--algorithm selects a matched (model, trainer) pair from `tokenizers`:
+
+    BPE        BPE       + BpeTrainer        frequency-based pair merging
+    WordPiece  WordPiece + WordPieceTrainer  likelihood-based pair merging
+    Unigram    Unigram   + UnigramTrainer    EM pruning of a piece seed set
+                                           (Kudo 2018, subword regularization)
+    WordLevel  WordLevel + WordLevelTrainer  whole-word lookup, no subwords
+
+Pre-tokenization
+----------------
+Deliberately none: the whole sequence is treated as a single word. Subword
+candidates are only ever formed *inside* a pre-tokenized word, so splitting per
+residue (e.g. Split(Regex("."), behavior="isolated")) would cap every piece at
+one character and collapse the vocabulary to the alphabet, never reaching
+--vocab_size. Keeping the sequence intact is what allows multi-residue pieces.
+
+Consequences:
+  - WordPiece applies max_input_chars_per_word to the *whole sequence*; see
+    --max_token_length.
+  - WordLevel has no subwords, so its vocabulary becomes a lookup of entire
+    sequences. Exposed for completeness, not useful for proteins.
+
+UNK
+---
+Every model is constructed with unk_token="[UNK]" so out-of-vocabulary input
+maps to a real token. Without it, `evaluate` would report a misleading 0% UNK
+rate.
+
+Metrics
+-------
+Proteins have no word boundaries, so `evaluate`'s tokens_per_word is really
+tokens per residue: 1.0 is character-level, below 1.0 is subword compression.
 """
-SentencePiece BPE Tokenizer
-as outlined in Kudo 2018 Subword Regularization: Improving Neural Network Translation Modelswith Multiple Subword Candidates
 
-The central idea is to `virtually augment training data with on-the-fly subword  sampling`,
-which  helps to improve the accuracy as well as robustness of NMT models.
-For better subword sampling they use the unigram language model, which unlike the greedy BPE approach
-(takes two tokens, looks at the frequency of each pair and then merges the pairs that have
-the highest combined frequency count) chooses the most likely likely combination.
-
-Algorithm is performed in Expectation Maximization (EM) setting:
-    0) convert all the input into unicode, even spaces (as underscores, '_')
-    1) calculate probabilities (frequency-based) of each subword token (can seed the subword token set with BPE)
-    2) with EM estimate a loss which would result if each subword token was discarded
-    3) discard tokens with the largest loss (can adjust the fraction of the worst tokens to drop with param )
-    <-- insert fraction param
-    4) repeat steps 1-3 until reached final vocabulary size or until there is no change in token numbers after successive iterations
-
-Pecularities:
-    - spaces encoded as "_", or symbol U+2581
-"""
 
 @click.group()
 def main():
     pass
 
+
 @main.command("train", context_settings={"show_default": True})
 @click.argument("files", type=click.Path(), nargs=-1)
 @click.option(
-    "--data_format", type=click.Choice(["line", "fasta", "foldcomp", "pdb"]),
-    default="line", help="Input format of the sequence files."
+    "--data_format",
+    type=click.Choice(["line", "fasta", "foldcomp", "pdb"]),
+    default="line",
+    help="Input format of the sequence files."
 )
 @click.option(
-    "-o", "--out", type=click.Path(), default="tokens.json", help="Path to the output directory, where the files will be saved"
+    "-o", "--out",
+    type=click.Path(),
+    default="tokens.json",
+    help="Path to the output directory, where the files will be saved"
+)
+@click.option(
+    "--algorithm",
+    type=click.Choice(["BPE", "WordPiece", "WordLevel", "Unigram"]),
+    default="BPE",
+    help="Subword algorithm; selects a matched model/trainer pair. WordLevel has "
+    "no subwords: with no pre-tokenizer its vocabulary is whole sequences, so it "
+    "is not useful for proteins."
 )
 @click.option("--vocab_size", type=int, default=30000, help="Vocabulary size.")
 @click.option(
-    "--min_frequency", type=int, default=0, help="The minimum frequency a pair should have in order to be merged."
+    "--min_frequency",
+    type=int,
+    default=0,
+    help="Minimum frequency for a merge (BPE/WordPiece) or a word (WordLevel) to "
+    "enter the vocabulary. Ignored by Unigram, whose trainer has no such "
+    "parameter."
 )
 @click.option(
-    "--max_token_length", type=int, default=None, help="Prevents create tokens logger than the specified size."
-)
-@click.option(
-    "--limit_alphabet", type=int, default=None, help="The size of alphabet character set (e.g., for English, |alphabet|=26)"
+    "--max_token_length",
+    type=int,
+    default=None,
+    help="Meaning depends on --algorithm. "
+    "BPE: longest merged token learned during training (unset = unlimited). "
+    "Unigram: max_piece_length, the longest candidate piece in the seed set "
+    "(unset = library default 16). "
+    "WordPiece: max_input_chars_per_word, an INFERENCE-time limit -- any word "
+    "longer than this becomes a single [UNK]. There is no pre-tokenizer here, so "
+    "the whole sequence is one word: this must exceed the longest sequence or "
+    "every input collapses to [UNK] (unset = 1000). "
+    "WordLevel: ignored."
 )
 @click.option(
     "--pretty", is_flag=True, help="Whether the JSON file should be pretty formatted."
 )
-@click.option(
-    "--batch_size", type=int, default=5000, help="The batch size."
-)
+@click.option("--batch_size", type=int, default=5000, help="The batch size.")
 @click.option("-v", "--verbose", is_flag=True, help="verbose output.")
 def train(**args):
     args = dict2object(**args)
 
+    algorithms = {
+        "BPE": {
+            "model_class": BPE,
+            "model_args": _opt(unk_token="[UNK]"),
+            "trainer_class": BpeTrainer,
+            "trainer_args": {
+                "min_frequency": args.min_frequency,
+                "max_token_length": args.max_token_length,
+            },
+        },
+        "WordPiece": {
+            "model_class": WordPiece,
+            "model_args": _opt(
+                unk_token="[UNK]", max_input_chars_per_word=args.max_token_length
+            ),
+            "trainer_class": WordPieceTrainer,
+            "trainer_args": {"min_frequency": args.min_frequency},
+        },
+        "WordLevel": {
+            "model_class": WordLevel,
+            "model_args": _opt(unk_token="[UNK]"),
+            "trainer_class": WordLevelTrainer,
+            "trainer_args": {"min_frequency": args.min_frequency},
+        },
+        "Unigram": {
+            "model_class": Unigram,
+            "model_args": {},
+            "trainer_class": UnigramTrainer,
+            "trainer_args": _opt(
+                unk_token="[UNK]", max_piece_length=args.max_token_length
+            ),
+        },
+    }
+    algorithm = dict2object(**algorithms[args.algorithm])
+
     # Initialize an empty tokenizer
-    tokenizer = Tokenizer(BPE(unk_token="[UNK]"))
+    tokenizer = Tokenizer(algorithm.model_class(**algorithm.model_args))
 
     # Setup trainer
-    trainer = BpeTrainer(
+    trainer = algorithm.trainer_class(
         vocab_size=args.vocab_size,
-        min_frequency=args.min_frequency,
-        max_token_length=args.max_token_length,
-        special_tokens=[
-            "[UNK]", "[CLS]", "[SEP]", "[PAD]", "[MASK]", "[BOS]", "[EOS]"
-        ],
+        show_progress=True,
+        special_tokens=["[UNK]", "[CLS]", "[SEP]", "[PAD]", "[MASK]", "[BOS]", "[EOS]"],
+        **algorithm.trainer_args,
     )
 
     tokenizer.train_from_iterator(
@@ -100,20 +179,27 @@ def train(**args):
     logger.info(encoded.ids)
     logger.info('done!')
 
+
 @main.command("evaluate", context_settings={"show_default": True})
 @click.argument("files", type=click.Path(), nargs=-1)
 @click.option(
-    "--data_format", type=click.Choice(["line", "fasta", "foldcomp", "pdb"]),
-    default="line", help="Input format of the sequence files."
+    "--data_format",
+    type=click.Choice(["line", "fasta", "foldcomp", "pdb"]),
+    default="line",
+    help="Input format of the sequence files."
 )
 @click.option(
-    "-m", "--model", type=click.Path(), default="tokens.json", help="Path to the tokenizer.json"
+    "-m",
+    "--model",
+    type=click.Path(),
+    default="tokens.json",
+    help="Path to the tokenizer.json"
 )
+@click.option("--batch_size", type=int, default=5000, help="The batch size.")
 @click.option(
-    "--batch_size", type=int, default=5000, help="The batch size."
-)
-@click.option(
-    "-o", "--output", type=click.Path(), default=None,
+    "-o", "--output",
+    type=click.Path(),
+    default=None,
     help="Write per-sequence metrics to this CSV (supports .gz; '-' for stdout). "
     "Columns: id, length, num_tokens, unk_count, tokens_per_word, unk_rate. "
     "If omitted, only the aggregate summary is printed."
@@ -165,7 +251,9 @@ def evaluate(**args):
         with opener(args.output, "w") as f:
             df.to_csv(f, index=False, float_format="%.4f")
 
-    # 1. Tokens per Word (Lower is usually better, ideally 1.1 to 1.4 for native text)
+    # 1. Tokens per residue (proteins have no word boundaries). 1.0 = character
+    # level, below 1.0 = subword compression. The 1.1-1.4 heuristic from natural
+    # language does not apply here.
     tokens_per_word = total_tokens / total_words if total_words > 0 else 0
 
     # 2. UNK Rate (Should be as close to 0% as possible)
@@ -178,15 +266,18 @@ def evaluate(**args):
 @main.command("viz", context_settings={"show_default": True})
 @click.argument("files", type=click.Path(), nargs=-1)
 @click.option(
-    "--data_format", type=click.Choice(["line", "fasta", "foldcomp", "pdb"]),
-    default="line", help="Input format of the sequence files."
+    "--data_format",
+    type=click.Choice(["line", "fasta", "foldcomp", "pdb"]),
+    default="line",
+    help="Input format of the sequence files."
 )
 @click.option(
-    "-m", "--model", type=click.Path(), default="tokens.json", help="Path to the tokenizer.json"
+    "-m", "--model",
+    type=click.Path(),
+    default="tokens.json",
+    help="Path to the tokenizer.json"
 )
-@click.option(
-    "--batch_size", type=int, default=5000, help="The batch size."
-)
+@click.option("--batch_size", type=int, default=5000, help="The batch size.")
 @click.option("-v", "--verbose", is_flag=True, help="verbose output.")
 def viz(**args):
     args = dict2object(**args)
@@ -194,7 +285,9 @@ def viz(**args):
     # Restoring model from learned vocab/merges
     tokenizer = Tokenizer.from_file(args.model)
 
-    for batch in line_iterator(args.files, args.data_format, batch_size=args.batch_size):
+    for batch in line_iterator(
+        args.files, args.data_format, batch_size=args.batch_size
+    ):
         for line in batch:
             encoded = tokenizer.encode(line)
             decoded = tokenizer.decode(encoded.ids)
@@ -202,9 +295,13 @@ def viz(**args):
             print(f"Original: {line}")
             print(f"Decoded:  {decoded}")
 
+
 @main.command("vocab", context_settings={"show_default": True})
 @click.option(
-    "-m", "--model", type=click.Path(), default="tokens.json", help="Path to the tokenizer.json"
+    "-m", "--model",
+    type=click.Path(),
+    default="tokens.json",
+    help="Path to the tokenizer.json"
 )
 @click.option("-v", "--verbose", is_flag=True, help="verbose output.")
 def vocab(**args):
@@ -227,6 +324,9 @@ def line_iterator(data_files: Sequence[str], data_format: str, batch_size: int =
         yield [record["text"] for record in batch]
 
 
+def _opt(**kwargs) -> dict:
+    return {k: v for k, v in kwargs.items() if v is not None}
+
+
 if __name__ == "__main__":
     main()
-

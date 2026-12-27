@@ -211,12 +211,24 @@ def train(**args):
     help="Number of trials to do to evaluate mutation stability."
 )
 @click.option(
+    "--mutation_stability_cascade_threshold",
+    type=int,
+    default=2,
+    help="Score above which will be mask cascade"
+)
+@click.option(
     "-o", "--output",
     type=click.Path(),
     default=None,
     help="Write per-sequence metrics to this CSV (supports .gz; '-' for stdout). "
     "Columns: id, length, num_tokens, unk_count, tokens_per_word, unk_rate. "
     "If omitted, only the aggregate summary is printed."
+)
+@click.option(
+    "--output_summary_file",
+    type=click.Path(),
+    default="-",
+    help="Write summaries to this file."
 )
 @click.option("--seed", type=int, default=42, help="Random seed for reproducibility.")
 @click.option("-v", "--verbose", is_flag=True, help="verbose output.")
@@ -296,7 +308,11 @@ def evaluate(**args):
                 }
                 if edit_distances is not None:
                     row["mean_token_edit_dist"] = float(np.mean(edit_distances))
-                    row["cascade_rate_pct"] = float(np.mean(edit_distances > 1) * 100)
+                    row["cascade_rate_pct"] = float(
+                        np.mean(
+                            edit_distances > args.mutation_stability_cascade_threshold
+                        ) * 100
+                    )
                 rows.append(row)
 
     if rows and args.output is not None:
@@ -315,37 +331,39 @@ def evaluate(**args):
     # 2. UNK Rate (Should be as close to 0% as possible)
     unk_rate = (unk_count / total_tokens) * 100 if total_tokens > 0 else 0
 
-    print(f"Tokens per Word: {tokens_per_word:.3f}")
-    print(f"UNK Token Rate:  {unk_rate:.3f}%")
-    if token_counts:
-        # 3 Probability distribution over active vocabulary
-        counts = np.array(list(token_counts.values()), dtype=np.float64)
-        probs = counts / counts.sum()
-        vocab_size = tokenizer.get_vocab_size(with_added_tokens=False)
-        # Shannon Entropy (bits)
-        shannon_h = -np.sum(probs * np.log2(probs))
-        # Rényi Entropy & Normalized Efficiency (0 to 1)
-        if args.renyi_alpha == 1.0:
-            renyi_h = shannon_h
-        else:
-            renyi_h = np.log2(
-                np.sum(probs ** args.renyi_alpha)
-            ) / (1.0 - args.renyi_alpha)
-        renyi_efficiency = renyi_h / np.log2(vocab_size)
-        active_vocab_ratio = len(token_counts) / vocab_size
+    with opener(args.output_summary_file, "w") as f:
+        f.write(f"Tokens per Word: {tokens_per_word:.3f}\n")
+        f.write(f"UNK Token Rate:  {unk_rate:.3f}%\n")
+        if token_counts:
+            # 3 Probability distribution over active vocabulary
+            counts = np.array(list(token_counts.values()), dtype=np.float64)
+            probs = counts / counts.sum()
+            vocab_size = tokenizer.get_vocab_size(with_added_tokens=False)
+            # Shannon Entropy (bits)
+            shannon_h = -np.sum(probs * np.log2(probs))
+            # Rényi Entropy & Normalized Efficiency (0 to 1)
+            if args.renyi_alpha == 1.0:
+                renyi_h = shannon_h
+            else:
+                renyi_h = np.log2(
+                    np.sum(probs ** args.renyi_alpha)
+                ) / (1.0 - args.renyi_alpha)
+            renyi_efficiency = renyi_h / np.log2(vocab_size)
+            active_vocab_ratio = len(token_counts) / vocab_size
 
-        print(f"Shannon Entropy: {shannon_h:.3f}")
-        print(
-            f"Rényi Efficiency (Higher = balanced vocab usage, fewer dead token): "
-            f"{renyi_efficiency:.3f}"
-        )
-        print(f"Active Vocab Rate: {active_vocab_ratio:.3f}")
-    if mutation_stabilities:
-        mutation_stabilities = np.concatenate(mutation_stabilities)
-        mean_token_edit_dist = float(np.mean(mutation_stabilities))
-        cascade_rate_pct = float(np.mean(mutation_stabilities > 1) * 100)
-        print(f"Mean Token Edit Distance: {mean_token_edit_dist:.3f}")
-        print(f"Cascade Rate: {cascade_rate_pct:.3f}%")
+            f.write(f"Shannon Entropy: {shannon_h:.3f}\n")
+            f.write(f"Bit per Word: {shannon_h * tokens_per_word}\n")
+            f.write(
+                f"Rényi Efficiency (Higher = balanced vocab usage, fewer dead token): "
+                f"{renyi_efficiency:.3f}\n"
+            )
+            f.write(f"Active Vocab Rate: {active_vocab_ratio:.3f}\n")
+        if mutation_stabilities:
+            mutation_stabilities = np.concatenate(mutation_stabilities)
+            mean_token_edit_dist = float(np.mean(mutation_stabilities))
+            cascade_rate_pct = float(np.mean(mutation_stabilities > 1) * 100)
+            f.write(f"Mean Token Edit Distance: {mean_token_edit_dist:.3f}\n")
+            f.write(f"Cascade Rate: {cascade_rate_pct:.3f}%")
 
 
 @main.command("viz", context_settings={"show_default": True})

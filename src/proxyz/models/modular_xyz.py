@@ -1560,6 +1560,18 @@ class XYZProcessor(ProcessorMixin):
                             examples[column][idx] = feat_fim(
                                 examples[column][idx], "labels" in column
                             )
+            if "residue_idx" in examples:
+                # Tag inherits the first residue idx of the segment it introduces;
+                # fall back to one-past-the-last when the suffix is empty (cut2 == n).
+                ridx = examples["residue_idx"][idx]
+                prefix_tag = ridx[:1]
+                suffix_tag = ridx[cut2:cut2 + 1] if cut2 < n else ridx[-1:] + 1
+                middle_tag = ridx[cut1:cut1 + 1]
+                if is_spm:
+                    parts = (suffix_tag, ridx[cut2:], prefix_tag, ridx[:cut1])
+                else:
+                    parts = (prefix_tag, ridx[:cut1], suffix_tag, ridx[cut2:])
+                examples["residue_idx"][idx] = torch.cat(parts + (middle_tag, ridx[cut1:cut2]))
         return examples
 
     def apply_crop(self, examples: dict, max_length: int | None = None) -> dict:
